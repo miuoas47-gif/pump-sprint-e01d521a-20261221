@@ -262,7 +262,23 @@ class SprintBot:
             gain = watch.price / entry - 1.0
             held = slot - pos["since"]
             buys, sells = watch.flow_totals()
-            fading = sells > buys and gain < 0.02
+            # Fade needs real sell dominance plus a price actually rolling
+            # over on the 60-slot horizon, not merely one noisy batch where
+            # sells edge out buys while price still holds.
+            short_ref = watch.reference_price(slot, 60)
+            short_momentum = (watch.price / short_ref - 1.0) if short_ref else 0.0
+            fading = (sells > buys * 1.25 and gain < 0.02
+                      and short_momentum < -0.015)
+            # Progressive trail: the further into profit the peak ran, the
+            # tighter the give-back allowed, locking in outsized moves
+            # while ordinary +12% trades keep the wider 7% breathing room.
+            peak_gain = pos["peak"] / entry - 1.0 if entry > 0 else 0.0
+            if peak_gain >= 0.30:
+                trail_gap = 0.05
+            elif peak_gain >= 0.20:
+                trail_gap = 0.06
+            else:
+                trail_gap = TRAIL_GAP
             reason = None
             if watch.complete:
                 reason = "complete"
@@ -271,7 +287,7 @@ class SprintBot:
             elif gain >= TAKE_PROFIT:
                 reason = "profit"
             elif (pos["peak"] >= entry * (1.0 + TRAIL_ARM)
-                  and watch.price <= pos["peak"] * (1.0 - TRAIL_GAP)):
+                  and watch.price <= pos["peak"] * (1.0 - trail_gap)):
                 reason = "trail"
             elif held >= FADE_MIN_HOLD_SLOTS and fading:
                 reason = "fade"
@@ -419,7 +435,21 @@ class SprintBot:
                 break
             watch = self.watches[mint]
             reserve_cap = int(watch.real_reserve * self.max_order_bps / 10_000 * 0.88)
-            wanted = PROBE_SIZE if is_probe else (STRONG_SIZE if strong else BASE_SIZE)
+            if is_probe:
+                # Late guardrail urgency graduates probe size up a little
+                # (still tiny vs capital) so a thin reserve cap is less
+                # likely to shrink it under the 0.01 SOL round-trip floor;
+                # early probes stay at the cheaper base size.
+                wanted = 60_000_000 if (elapsed > 18_000 and distinct < 20) else PROBE_SIZE
+            else:
+                wanted = STRONG_SIZE if strong else BASE_SIZE
+                # Drawdown-scaled sizing: de-risk gradually instead of the
+                # binary exposure-cap halving alone.  Probes are exempt --
+                # the distinct-mint guardrail must still be satisfiable.
+                if drawdown > 0.15:
+                    wanted //= 2
+                elif drawdown > 0.08:
+                    wanted = wanted * 3 // 4
             size = min(wanted, reserve_cap, self.cash // 4,
                        exposure_cap - exposure)
             if size < MIN_ROUND_TRIP_BUY * 2:
